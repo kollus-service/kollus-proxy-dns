@@ -1,5 +1,9 @@
 # Kollus 비디오 플레이어 내부망 서비스 구성 아키텍처
 
+> **기본 권장 방식이 아닙니다.** 내부망은 **방화벽 도메인 화이트리스트 허용**을 먼저 검토합니다.  
+> 구축·운영은 고객사 책임이며, 적용 사례에서 재생 실패·방화벽 허용 누락 등 이슈가 지속 발생했습니다.  
+> Kollus 도메인·CDN 구성 변경 시 DNS·프록시 설정도 함께 변경이 필요합니다.
+
 ---
 
 ## 1. 배경 및 목적
@@ -30,7 +34,7 @@
 │        │ DNS 질의: v.kr.kollus.com?                 
 │        ▼                                           
 │  [DNS 서버]                                         
-│   *.kollus.com → 프록시 서버 IP 응답                   
+│   kollus 도메인 → 도메인별 프록시 서버 IP 응답            
 │        │                                           
 │        │ HTTPS (443)                               
 │        ▼                                           
@@ -76,6 +80,22 @@ kollus.com의 공인 인증서가 클라이언트까지 그대로 전달되므�
 
 ---
 
+### ③ 도메인별 IP 분리 (HTTP/2 연결 재사용 방지)
+
+```
+여러 kollus 도메인이 같은 프록시 IP로 응답되면
+→ 브라우저가 먼저 연 HTTP/2 연결을 다른 도메인 요청에도 재사용 (Connection Coalescing)
+→ 프록시는 처음 연결의 SNI 기준으로만 터널링
+→ 다른 도메인 요청이 엉뚱한 서버로 전달되어 404
+```
+
+브라우저는 IP가 같고 인증서가 두 도메인을 함께 포함하면 새 연결을 만들지 않습니다.  
+실제로 `v.kr.kollus.com` 연결이 `file.kollus.com` 요청에 재사용되어  
+플레이어 JS·CSS가 모두 404로 떨어지고 검은 화면만 나온 사례가 있습니다.
+
+프록시는 TLS를 풀지 않으므로 프록시 설정만으로는 막을 수 없습니다.  
+**DNS에서 도메인마다 서로 다른 프록시 IP를 응답**해야 합니다 (6절).
+
 ---
 
 ## 5. 프록시 소프트웨어 선택지
@@ -88,23 +108,74 @@ TCP 터널링(SNI Pass-through)을 지원하는 소프트웨어라면 모두 적
 | **nginx** | 웹서버 겸용, stream 모듈로 지원 | 기존 nginx 운영 중인 경우 |
 | **Envoy** | 클라우드 네이티브, 고성능 | 컨테이너/쿠버네티스 환경 |
 
-> 본 구성은 nginx stream 모듈로 검증 완료
+> 기본 터널링(①②)은 nginx stream 모듈로 검증 완료, 도메인별 IP 분리(③)는 장애 분석 결과 반영
 
 ---
 
-## 6. 도메인 커버리지
+## 6. 도메인 및 IP 구성
 
-Kollus 서비스에 사용되는 모든 도메인이 `*.kollus.com` 하위에 있어  
-**와일드카드 하나로 전체 커버** 가능합니다.
+Kollus 플레이어가 호출하는 도메인은 모두 `*.kollus.com` 하위입니다.  
+다만 ③에 따라 **하나의 IP로 묶지 않고, 도메인마다 프록시 IP를 따로 응답**합니다.
 
-| 도메인 | 역할 |
-|--------|------|
-| `v.kr.kollus.com` | 플레이어 페이지 |
-| `api.kr.kollus.com` | 미디어 API |
-| `multicdn-w55.kollus.com` | CDN 라우터 |
-| `ucdn.kollus.com` | 미디어 세그먼트 |
-| `lcdn.kollus.com` | 미디어 세그먼트 |
-| `*.video.kr.kollus.com` | 고객사 전용 도메인 |
+| 도메인 | 역할 | DNS 응답 IP (예시) |
+|--------|------|------------------|
+| `v.kr.kollus.com` | 플레이어 페이지 | 10.0.0.11 |
+| `api.kr.kollus.com` | 미디어 API | 10.0.0.12 |
+| `file.kollus.com` | 플레이어 정적 파일 (JS·CSS) | 10.0.0.13 |
+| `multicdn-w55.kollus.com` | CDN 라우터 | 10.0.0.14 |
+| `ucdn.kollus.com` | 미디어 세그먼트 | 10.0.0.15 |
+| `lcdn.kollus.com` | 미디어 세그먼트 | 10.0.0.16 |
+| `<고객사>.video.kr.kollus.com` | 고객사 전용 도메인 | 10.0.0.17 |
+
+> 인증서·HTTP/2 구성은 CDN 쪽에서 바뀔 수 있어 도메인마다 IP를 하나씩 두는 것을 기준으로 합니다.  
+> 호출 도메인은 계정마다 다를 수 있으니 개발자 도구(Network 탭)로 확인 후 맞춥니다.
+
+### 프록시 서버 IP 추가
+
+```bash
+# 인터페이스 이름과 대역은 환경에 맞게 변경
+nmcli con mod eth0 +ipv4.addresses 10.0.0.12/24
+nmcli con up eth0
+```
+
+### nginx stream 설정 예시
+
+```nginx
+stream {
+    log_format proxy '$remote_addr [$time_local] $ssl_preread_server_name';
+    access_log /var/log/nginx/stream-access.log proxy;
+
+    # 프록시 서버는 kollus.com의 실제 외부 IP를 조회해야 하므로 외부 DNS를 사용
+    # (내부 DNS를 쓰면 프록시 자기 자신의 IP가 돌아와 연결이 순환됨)
+    resolver <외부 DNS 서버 IP> valid=30s ipv6=off;
+
+    map $ssl_preread_server_name $upstream {
+        ~\.kollus\.com$  $ssl_preread_server_name;
+    }
+
+    server {
+        listen 10.0.0.11:443;
+        listen 10.0.0.12:443;
+        listen 10.0.0.13:443;
+        listen 10.0.0.14:443;
+        listen 10.0.0.15:443;
+        listen 10.0.0.16:443;
+        listen 10.0.0.17:443;
+
+        ssl_preread on;
+        proxy_pass  $upstream:443;
+    }
+}
+```
+
+### 구성 확인
+
+| 확인 항목 | 방법 | 기대 결과 |
+|----------|------|----------|
+| DNS 응답 | 클라이언트에서 `nslookup file.kollus.com` | 6절 표의 해당 도메인 IP |
+| 프록시 listen | 프록시 서버에서 `ss -tlnp \| grep 443` | 모든 IP에서 443 listen |
+| 도메인별 연결 | 재생 후 `tail -f /var/log/nginx/stream-access.log` | 도메인마다 별도 연결 로그 |
+| 브라우저 | 개발자 도구 Network 탭 | 도메인별 Remote Address가 서로 다름 |
 
 ---
 
@@ -112,9 +183,20 @@ Kollus 서비스에 사용되는 모든 도메인이 `*.kollus.com` 하위에 �
 
 | 항목 | 내용 |
 |------|------|
-| 프록시 서버 | 내/외부망 동시 연결 가능한 서버 1대 |
+| 프록시 서버 | 내/외부망 동시 연결 가능한 서버 1대, 내부 IP는 도메인 수만큼 |
 | 외부 연결 | 프록시 서버 → `*.kollus.com` 443 아웃바운드 허용 |
-| 내부 DNS | 기존 DNS 서버 조건부 전달 또는 신규 구성 |
+| 내부 DNS | 기존 DNS 서버 조건부 전달 또는 신규 구성 (도메인별 A 레코드) |
 | 클라이언트 | DHCP 환경 자동 적용, 고정 IP는 DNS 주소만 변경 |
+| 구축·운영 | 고객사(또는 고객사 개발사) |
+
+### 이 구성이 다루지 않는 구간
+
+이 프록시는 **내부 클라이언트 → Kollus** 방향의 재생 트래픽만 중계합니다.  
+아래 구간은 별도로 방화벽 허용이 필요합니다.
+
+| 구간 | 방향 | 필요한 조치 |
+|------|------|------------|
+| Callback (LMS·DRM 콜백 등) | Kollus → 고객사 서버 | 고객사 서버 인바운드에 Kollus 발신 IP 대역 허용 |
+| 고객사 서버의 Kollus API 호출 | 고객사 서버 → Kollus | 고객사 서버 아웃바운드에 API 도메인(또는 IP 대역) 허용 |
 
 ---
